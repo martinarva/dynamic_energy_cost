@@ -17,6 +17,7 @@ import pytest
 from homeassistant.const import EVENT_STATE_CHANGED
 from homeassistant.core import Event, HassJob, HomeAssistant, State, callback
 from homeassistant.helpers import (
+    area_registry as ar,
     device_registry as dr,
     entity_registry as er,
     restore_state,
@@ -35,9 +36,14 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.dynamic_energy_cost.const import (
     DAILY,
     DOMAIN,
+    HOURLY,
+    MANUAL,
     MONTHLY,
+    QUARTERLY,
     REAL_TIME,
     SELECTED_SENSORS,
+    WEEKLY,
+    YEARLY,
 )
 from custom_components.dynamic_energy_cost.entity import BaseUtilitySensor
 from custom_components.dynamic_energy_cost.sensor import RealTimeCostSensor
@@ -694,3 +700,248 @@ async def test_cost_sensors_get_their_own_device_without_a_source_device(
     registry = er.async_get(hass)
     for key in (DAILY, MONTHLY):
         assert registry.async_get(_entity_id(hass, entry, key)).device_id == own[0].id
+
+
+@pytest.mark.parametrize(
+    (
+        "area",
+        "device_name",
+        "source_object_id",
+        "source_name",
+        "has_entity_name",
+        "source_key",
+        "channel",
+        "expected_prefix",
+    ),
+    [
+        (
+            "Our Bedroom",
+            "Template Smart Plug",
+            "our_bedroom_template_smart_plug_daily_energy",
+            "Daily Energy",
+            True,
+            "energy_sensor",
+            "",
+            "our_bedroom_template_smart_plug",
+        ),
+        (
+            None,
+            "Living Room Desk",
+            "living_room_desk_energy",
+            "Living Room Desk Energy",
+            False,
+            "energy_sensor",
+            "",
+            "living_room_desk",
+        ),
+        (
+            "Kitchen",
+            "Dual Outlet",
+            "kitchen_dual_outlet_outlet_1_daily_energy",
+            "Outlet 1 Daily Energy",
+            True,
+            "energy_sensor",
+            "Outlet 1 ",
+            "kitchen_dual_outlet_outlet_1",
+        ),
+        (
+            "Kitchen",
+            "Dual Outlet",
+            "kitchen_dual_outlet_outlet_2_power",
+            "Outlet 2 Power",
+            True,
+            "power_sensor",
+            "Outlet 2 ",
+            "kitchen_dual_outlet_outlet_2",
+        ),
+        (
+            "Our Bedroom",
+            "Template Smart Plug",
+            "our_bedroom_template_smart_plug_power",
+            "Power",
+            True,
+            "power_sensor",
+            "",
+            "our_bedroom_template_smart_plug",
+        ),
+        (
+            "Our Bedroom",
+            "Template Smart Plug",
+            "our_bedroom_template_smart_plug_daily_energy",
+            None,
+            False,
+            "energy_sensor",
+            "",
+            "our_bedroom_template_smart_plug",
+        ),
+    ],
+)
+async def test_cost_names_follow_source_device_and_area(
+    hass: HomeAssistant,
+    area,
+    device_name,
+    source_object_id,
+    source_name,
+    has_entity_name,
+    source_key,
+    channel,
+    expected_prefix,
+) -> None:
+    """Names are device-relative, regardless of the source entity ID format."""
+    # Older HA releases do not generate area-prefixed entity IDs. They should
+    # still get correctly named sensors and the same device-relative names.
+    registry = er.async_get(hass)
+    supports_area_ids = hasattr(er, "EntityNamePart")
+    meter = MockConfigEntry(domain="test_meter")
+    meter.add_to_hass(hass)
+    devices = dr.async_get(hass)
+    device = devices.async_get_or_create(
+        config_entry_id=meter.entry_id,
+        identifiers={("test_meter", "meter")},
+        name=device_name,
+    )
+    if area:
+        area_entry = ar.async_get(hass).async_create(area)
+        devices.async_update_device(device.id, area_id=area_entry.id)
+
+    source_entry = registry.async_get_or_create(
+        "sensor",
+        "test_meter",
+        "source",
+        suggested_object_id=source_object_id,
+        device_id=device.id,
+        config_entry=meter,
+        original_name=source_name,
+        has_entity_name=has_entity_name,
+    )
+    source = source_entry.entity_id
+    await _set(hass, PRICE, 0.20, "EUR/kWh")
+    await _set(hass, source, 100.0, "W" if source_key == "power_sensor" else "kWh")
+    intervals = [
+        (QUARTERLY, "15_minute", "15-Minute"),
+        (HOURLY, "hourly", "Hourly"),
+        (DAILY, "daily", "Daily"),
+        (WEEKLY, "weekly", "Weekly"),
+        (MONTHLY, "monthly", "Monthly"),
+        (YEARLY, "yearly", "Yearly"),
+        (MANUAL, "manual", "Manual"),
+    ]
+    if source_key == "power_sensor":
+        intervals.append((REAL_TIME, "real_time", "Real Time"))
+    entry = _entry(source_key, source, [key for key, _, _ in intervals])
+    await _setup(hass, entry)
+    if area and not supports_area_ids:
+        expected_prefix = expected_prefix.removeprefix(
+            area.lower().replace(" ", "_") + "_"
+        )
+
+    for key, slug, label in intervals:
+        entity_id = _entity_id(hass, entry, key)
+        assert entity_id == f"sensor.{expected_prefix}_{slug}_energy_cost"
+        registered = registry.async_get(entity_id)
+        assert registered.device_id == device.id
+        assert registered.original_name == f"{channel}{label} Energy Cost"
+        assert registered.has_entity_name
+        assert hass.states.get(entity_id).attributes["friendly_name"] == (
+            f"{device_name} {channel}{label} Energy Cost"
+        )
+
+
+async def test_cost_name_update_keeps_existing_entity_id(hass: HomeAssistant) -> None:
+    """A naming-only update does not recreate or rename existing cost entities."""
+    registry = er.async_get(hass)
+    meter = MockConfigEntry(domain="test_meter")
+    meter.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=meter.entry_id,
+        identifiers={("test_meter", "meter")},
+        name="Template Smart Plug",
+    )
+    source = registry.async_get_or_create(
+        "sensor",
+        "test_meter",
+        "source",
+        suggested_object_id="our_bedroom_template_smart_plug_daily_energy",
+        device_id=device.id,
+        config_entry=meter,
+        original_name="Daily Energy",
+        has_entity_name=True,
+    ).entity_id
+    await _set(hass, PRICE, 0.20, "EUR/kWh")
+    await _set(hass, source, 100.0, "kWh")
+    entry = _entry("energy_sensor", source, [DAILY])
+    entry.add_to_hass(hass)
+    old = registry.async_get_or_create(
+        "sensor",
+        DOMAIN,
+        f"{entry.entry_id}_daily_cost",
+        suggested_object_id="legacy_duplicate_daily_energy_cost",
+        config_entry=entry,
+        device_id=device.id,
+        original_name="Legacy Duplicate Daily Energy Cost",
+    )
+    old_id = old.entity_id
+    mock_restore_cache(
+        hass,
+        [
+            State(
+                old_id,
+                "1.23",
+                {
+                    "cumulative_cost": 1.23,
+                    "cumulative_energy": 6.15,
+                    "last_energy_reading": 100.0,
+                },
+            )
+        ],
+    )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert _entity_id(hass, entry, DAILY) == old_id
+    updated = registry.async_get(old_id)
+    assert updated.id == old.id
+    assert updated.unique_id == old.unique_id
+    assert updated.original_name == "Daily Energy Cost"
+    assert _value(hass, old_id) == pytest.approx(1.23)
+    assert hass.states.get(old_id).attributes["cumulative_energy"] == pytest.approx(
+        6.15
+    )
+
+
+async def test_multiple_cost_sources_keep_channel_names(hass: HomeAssistant) -> None:
+    """Cost sensors on two outlets of the same device remain distinguishable."""
+    registry = er.async_get(hass)
+    meter = MockConfigEntry(domain="test_meter")
+    meter.add_to_hass(hass)
+    devices = dr.async_get(hass)
+    device = devices.async_get_or_create(
+        config_entry_id=meter.entry_id,
+        identifiers={("test_meter", "meter")},
+        name="Original Device",
+    )
+    devices.async_update_device(device.id, name_by_user="Dual Outlet")
+    await _set(hass, PRICE, 0.20, "EUR/kWh")
+
+    cost_ids = []
+    for outlet in (1, 2):
+        source = registry.async_get_or_create(
+            "sensor",
+            "test_meter",
+            f"source-{outlet}",
+            suggested_object_id=f"original_device_outlet_{outlet}_energy",
+            device_id=device.id,
+            config_entry=meter,
+            original_name=f"Original Device Outlet {outlet} Energy",
+            has_entity_name=False,
+        ).entity_id
+        await _set(hass, source, 100.0, "kWh")
+        entry = _entry("energy_sensor", source, [DAILY])
+        await _setup(hass, entry)
+        entity_id = _entity_id(hass, entry, DAILY)
+        assert entity_id == f"sensor.dual_outlet_outlet_{outlet}_daily_energy_cost"
+        assert (
+            registry.async_get(entity_id).original_name
+            == f"Outlet {outlet} Daily Energy Cost"
+        )
+        cost_ids.append(entity_id)
+    assert len(set(cost_ids)) == 2

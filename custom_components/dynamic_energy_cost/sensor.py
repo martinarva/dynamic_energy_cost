@@ -9,6 +9,7 @@ from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers import (
+    area_registry as ar,
     device_registry as dr,
     entity_platform,
     entity_registry as er,
@@ -20,6 +21,7 @@ from homeassistant.helpers.restore_state import (
     RestoredExtraData,
     RestoreEntity,
 )
+from homeassistant.util import slugify
 from homeassistant.util.dt import now
 
 try:
@@ -77,6 +79,85 @@ def _resolve_source_device(hass: HomeAssistant, source_entity_id: str):
         dev_reg = dr.async_get(hass)
         return dev_reg.async_get(entry.device_id)
     return None
+
+
+def _strip_name_prefix(name: str, prefix: str) -> str:
+    """Remove a matching, whole-word prefix without changing the channel label."""
+    words = name.split()
+    prefix_words = prefix.split()
+    if [word.casefold() for word in words[: len(prefix_words)]] == [
+        word.casefold() for word in prefix_words
+    ]:
+        return " ".join(words[len(prefix_words) :])
+    return name
+
+
+def _source_base_name(
+    hass: HomeAssistant, source_entity_id: str, device_entry, measurement: str
+) -> str:
+    """Return the consumption channel name, relative to its source device.
+
+    Entity IDs can contain area, floor, parent device and device names.
+    Prefer the entity registry's actual name instead of parsing those IDs.
+    Preserve the old naming for sources without a device.
+    """
+    object_id = source_entity_id.split(".")[-1]
+    if device_entry is None:
+        return " ".join(
+            word
+            for word in object_id.replace("_", " ").split()
+            if word.lower() != measurement
+        ).title()
+
+    entry = er.async_get(hass).async_get(source_entity_id)
+    name = None
+    if entry is not None:
+        name = entry.name if entry.name is not None else entry.original_name
+        if entry.has_entity_name:
+            # A named source with has_entity_name is already device-relative.
+            # A source with no name represents the device's main function.
+            name = name or ""
+    if name is None:
+        # Older integrations may have no registry name. Use the display name
+        # when available, then fall back to the source object ID.
+        state = hass.states.get(source_entity_id)
+        name = state.attributes.get("friendly_name") if state else None
+        if name is None:
+            name = object_id.replace("_", " ").title()
+            area_id = (entry.area_id if entry else None) or device_entry.area_id
+            if area_id and (area := ar.async_get(hass).async_get_area(area_id)):
+                name = _strip_name_prefix(name, slugify(area.name).replace("_", " "))
+
+    # Legacy source integrations may include a device name in their entity
+    # names. Strip only a known device prefix; retain meaningful channel names.
+    if entry is None or not entry.has_entity_name:
+        device_names = {
+            device_name
+            for device_name in (device_entry.name, device_entry.name_by_user)
+            if device_name
+        }
+        for device_name in sorted(device_names, key=len, reverse=True):
+            stripped = _strip_name_prefix(name, device_name)
+            if stripped == name:
+                stripped = _strip_name_prefix(
+                    name, slugify(device_name).replace("_", " ")
+                )
+            if stripped != name:
+                name = stripped
+                break
+
+    # The cost sensor names supply the interval and measurement type themselves.
+    words = name.split()
+    if words and words[-1].casefold() == measurement:
+        words.pop()
+        if measurement == "energy" and words and words[-1].casefold() == "daily":
+            words.pop()
+    return " ".join(words)
+
+
+def _cost_name(base_name: str, suffix: str) -> str:
+    """Join an optional consumption channel and a cost sensor name."""
+    return f"{base_name} {suffix}" if base_name else suffix
 
 
 def _fallback_device_info(config_entry, device_name, device_entry):
@@ -337,22 +418,14 @@ class RealTimeCostSensor(SensorEntity):
             power_sensor_id,
         )
 
-        # Extract a friendly name from the power sensor's entity ID
-        base_part = power_sensor_id.split(".")[
-            -1
-        ]  # Assuming entity_id format like 'sensor.heat_pump_power'
-        friendly_name_parts = base_part.replace("_", " ").split()  # Split into words
-        friendly_name_parts = [
-            word for word in friendly_name_parts if word.lower() != "power"
-        ]  # Remove the word "Power"
-        friendly_name = " ".join(friendly_name_parts).title()  # Rejoin and title-case
-        self._base_name = friendly_name + " Real Time Energy Cost"
-
-        # Prepare a device name using the friendly base part
-        self._device_name = friendly_name + " Dynamic Energy Cost"
-
-        # Link to the source power sensor's device when available
+        # Use relative names only when attaching to an existing source device.
         self.device_entry = _resolve_source_device(hass, power_sensor_id)
+        self._attr_has_entity_name = self.device_entry is not None
+        friendly_name = _source_base_name(
+            hass, power_sensor_id, self.device_entry, "power"
+        )
+        self._base_name = _cost_name(friendly_name, "Real Time Energy Cost")
+        self._device_name = _cost_name(friendly_name, "Dynamic Energy Cost")
 
     @property
     def unique_id(self):
@@ -521,25 +594,15 @@ class EnergyCostSensor(RestoreEntity, BaseUtilitySensor):
             price_sensor_id,
         )
 
-        # Generate friendly names based on the energy sensor's ID
-        base_part = energy_sensor_id.split(".")[-1]
-        friendly_name_parts = base_part.replace("_", " ").split()
-
-        # Exclude words that are commonly not part of the main identifier
-        friendly_name_parts = [
-            word for word in friendly_name_parts if word.lower() != "energy"
-        ]
-
-        friendly_name = " ".join(friendly_name_parts).title()
-
-        self._base_name = friendly_name
-        self._name = (
-            f"{self._base_name} {interval_display_name(self._interval)} Energy Cost"
-        )
-        self._device_name = friendly_name + " Dynamic Energy Cost"
-
-        # Link to the source energy sensor's device when available
         self.device_entry = _resolve_source_device(hass, energy_sensor_id)
+        self._attr_has_entity_name = self.device_entry is not None
+        self._base_name = _source_base_name(
+            hass, energy_sensor_id, self.device_entry, "energy"
+        )
+        self._name = _cost_name(
+            self._base_name, f"{interval_display_name(self._interval)} Energy Cost"
+        )
+        self._device_name = _cost_name(self._base_name, "Dynamic Energy Cost")
 
     @property
     def unique_id(self):
@@ -767,10 +830,13 @@ class PowerCostSensor(BaseUtilitySensor, RestoreEntity):
         self.device_entry = real_time_cost_sensor.device_entry
         self._config_entry = real_time_cost_sensor._config_entry
         self._device_name = real_time_cost_sensor._device_name
-        base_name = real_time_cost_sensor.name.replace(
-            " Real Time Energy Cost", ""
+        self._attr_has_entity_name = real_time_cost_sensor.has_entity_name is True
+        base_name = real_time_cost_sensor.name.removesuffix(
+            "Real Time Energy Cost"
         ).strip()
-        self._name = f"{base_name} {interval_display_name(interval)} Energy Cost"
+        self._name = _cost_name(
+            base_name, f"{interval_display_name(interval)} Energy Cost"
+        )
 
     async def async_added_to_hass(self):
         """Restore state and set up updates when added to Home Assistant."""
